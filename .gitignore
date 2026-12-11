@@ -1,0 +1,16 @@
+# 环境与缓存（体积大，可重建）
+.conda/
+.home/
+.cache/
+.smoke_data/
+
+# 数据与运行产物（用脚本重新生成）
+data/
+outputs/
+
+# 课件
+*.pdf
+
+# Python
+__pycache__/
+*.pyc

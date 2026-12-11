@@ -1,0 +1,29 @@
+# Study 3 — counterfactual augmentation with text-to-image diffusion
+gen:
+  enabled: true
+  model: stable-diffusion-v1-5/stable-diffusion-v1-5
+  per_combo: 1500      # per rare combination (waterbird/land, landbird/water)
+  steps: 25
+  guidance: 7.5
+  batch: 8
+
+train:
+  arch: resnet50
+  pretrained: true
+  epochs: 30
+  batch: 64
+  lr: 0.001
+  wd: 0.0005
+  label_smoothing: 0.0
+  seeds: [0, 1]
+  workers: 12
+  jtt_stage1_epochs: 10
+  jtt_upweight: 3.0
+
+runs:
+  - {name: erm}
+  - {name: groupdro}
+  - {name: jtt}
+  - {name: diff}
+  - {name: diff_dro}
+  - {name: dup}          # control: real data + duplicated real images

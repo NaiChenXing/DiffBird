@@ -1,0 +1,13 @@
+# torch / torchvision 由 scripts/setup.sh 从 CUDA wheel 源安装：
+#   torch==2.6.0+cu124  torchvision==0.21.0+cu124
+
+diffusers==0.32.2
+transformers==4.49.0      # diffusers 的 SD 管线依赖其 CLIP 组件
+datasets==3.3.2           # 仅 scripts/prepare_data.py 使用
+accelerate==1.4.0
+safetensors==0.5.3
+huggingface-hub==0.29.3
+numpy==2.2.2
+pillow==11.1.0
+pyyaml==6.0.2
+matplotlib==3.10.0        # scripts/report.py 出图
