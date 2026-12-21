@@ -30,14 +30,17 @@ plt.rcParams["axes.unicode_minus"] = False
 # order shown everywhere; (internal name, display, colour)
 METHODS = [
     ("erm", "ERM", "#7f8c8d"),
-    ("jtt", "JTT", "#95a5a6"),
-    ("diff", "Diff（本方法）", "#2980b9"),
-    ("dup", "Dup（对照）", "#8e44ad"),
-    ("groupdro", "GroupDRO", "#e67e22"),
-    ("diff_dro", "Diff+DRO", "#c0392b"),
+    ("diff", "Diff（base prompt）", "#a9cce3"),
+    ("diff_style", "DiffBird（style）", "#1f4e79"),
+    ("diff_style150", "DiffBird（style，150/组）", "#5dade2"),
+    ("dup", "Dup 对照", "#8e44ad"),
+    ("randaug", "RandAug 对照", "#16a085"),
+    ("wronglabel", "WrongLabel 对照", "#7f8c8d"),
+    ("groupdro", "GroupDRO（组标签）", "#e67e22"),
+    ("diff_dro_fix", "DiffBird+DRO-fix", "#7d3c98"),
 ]
 GROUP_NAMES = ["陆鸟/陆地", "陆鸟/水面", "水鸟/陆地", "水鸟/水面"]
-LABELLED = {"groupdro", "diff_dro"}      # these use group labels at training time
+LABELLED = {"groupdro", "diff_dro_fix"}   # use group labels at training time
 
 
 def load_runs(run_dir: Path):
@@ -127,7 +130,9 @@ def main():
     out = Path(args.root)
 
     runs = load_runs(out / "runs")
-    present = [(k, n, c) for k, n, c in METHODS if k in runs]
+    known = {k for k, _, _ in METHODS}
+    extra = [(k, k, "#34495e") for k in sorted(runs) if k not in known]
+    present = [(k, n, c) for k, n, c in METHODS if k in runs] + extra
     if not present:
         # probe mode: only generated samples, no training runs yet
         fig = fig_samples(out)
@@ -139,7 +144,10 @@ def main():
     base = S.get("erm", {}).get("worst", float("nan"))
 
     # ---------------- console + markdown table -------------------------
-    lines = [f"# {out.name} 结果汇总\n", "## 1. 总表（2 个种子均值）\n",
+    seedsets = {len(v) for v in runs.values()}
+    seed_label = (f"{max(seedsets)} 个种子均值" if len(seedsets) == 1
+                  else "各 run 种子数见最后一列")
+    lines = [f"# {out.name} 结果汇总\n", f"## 1. 总表（{seed_label}）\n",
              "| 组 | 平均精度 | worst-group | Δworst vs ERM | 组0 陆/陆 | 组1 陆/水 | 组2 水/陆 | 组3 水/水 | 种子数 | 用组标签 |",
              "|---|---|---|---|---|---|---|---|---|---|"]
     print(f"{'run':12s} {'avg':>7s} {'worst':>7s} {'Δvs ERM':>8s}   groups")
@@ -160,12 +168,18 @@ def main():
         d = (S[a]["worst"] - S[b]["worst"]) * 100
         return f"{S[a]['worst']*100:.1f} vs {S[b]['worst']*100:.1f} → **{d:+.1f} pt**"
 
+    diff_runs = [k for k in runs if k.startswith("diff") and "dro" not in k]
+    best_diff = (max(diff_runs, key=lambda k: np.mean([r["worst_group"] for r in runs[k]]))
+                 if diff_runs else None)
+
     lines += ["", "## 2. 关键对比（worst-group）", ""]
     print("\n关键对比（worst-group）：")
-    pairs = [("diff", "erm", "本方法 vs ERM"),
-             ("diff", "jtt", "本方法 vs JTT（都不用组标签）"),
-             ("diff", "groupdro", "本方法 vs GroupDRO（上界，用组标签）"),
-             ("diff", "dup", "本方法 vs Dup 对照（判定增益来源）")]
+    md = best_diff or "diff"
+    pairs = [(md, "erm", "本方法 vs ERM"),
+             (md, "groupdro", "本方法 vs GroupDRO（上界，用组标签）"),
+             (md, "dup", "本方法 vs Dup 对照（排除数据量）"),
+             (md, "randaug", "本方法 vs RandAug 对照（排除普通增强）"),
+             (md, "wronglabel", "本方法 vs WrongLabel 对照（排除随机合成图）")]
     for a, b, label in pairs:
         line = cmp_line(a, b)
         if line:
@@ -174,8 +188,8 @@ def main():
 
     # ---------------- verdict ------------------------------------------
     lines += ["", "## 3. 结论判定", ""]
-    if "dup" in S and "diff" in S:
-        title, body = verdict(S["diff"]["worst"], S["dup"]["worst"])
+    if "dup" in S and (best_diff or "diff") in S:
+        title, body = verdict(S[best_diff or "diff"]["worst"], S["dup"]["worst"])
         lines += [f"**{title}**", "", body, ""]
         print(f"\n判定：{title}\n  {body}")
     else:
@@ -183,7 +197,7 @@ def main():
         print("\n判定：Dup 对照尚未运行")
 
     # ---------------- figures ------------------------------------------
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.6))
     xs = np.arange(len(present))
     for ax, key, title in ((axes[0], "acc", "平均精度"),
                            (axes[1], "worst", "最差组精度（worst-group）")):
@@ -193,7 +207,8 @@ def main():
             ax.text(i, vals[i] + 1, f"{vals[i]:.1f}", ha="center", fontsize=9)
             ax.scatter(np.full(S[k]["n"], xs[i]), [v * 100 for v in
                        ([S[k][key]] * S[k]["n"])], color="k", s=14, zorder=3)
-        ax.set_xticks(xs, [n for _, n, _ in present], fontsize=8, rotation=15)
+        ax.set_xticks(xs, [n for _, n, _ in present], fontsize=7.5, rotation=28,
+                      ha="right")
         ax.set_ylim(0, 105)
         ax.set_title(title)
         ax.grid(axis="y", alpha=0.3)

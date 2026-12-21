@@ -36,13 +36,15 @@ def build_model(arch="resnet18", num_classes=10, image_size=64, pretrained=False
 def make_transforms(image_size, train=True):
     from torchvision import transforms as T
 
+    mean = [0.485, 0.456, 0.406]
+    std = [0.229, 0.224, 0.225]
     if train:
         return T.Compose([T.RandomCrop(image_size, padding=4),
                           T.RandomHorizontalFlip(),
                           T.ToTensor(),
-                          T.Normalize([0.5] * 3, [0.5] * 3)])
+                          T.Normalize(mean, std)])
     return T.Compose([T.Resize(image_size), T.CenterCrop(image_size), T.ToTensor(),
-                      T.Normalize([0.5] * 3, [0.5] * 3)])
+                      T.Normalize(mean, std)])
 
 
 # --------------------------------------------------------------------------
@@ -52,21 +54,28 @@ def make_transforms(image_size, train=True):
 class GroupDROLoss(nn.Module):
     """Group DRO over a fixed set of groups (Sagawa et al., 2020)."""
 
-    def __init__(self, num_groups, eta=0.01, device="cpu"):
+    def __init__(self, num_groups, eta=0.01, device="cpu", num_real=None):
         super().__init__()
-        self.q = torch.ones(num_groups, device=device) / num_groups
+        self.num_real = int(num_real or num_groups)
+        self.q = torch.ones(self.num_real, device=device) / self.num_real
         self.eta = eta
         self.device = device
 
     def forward(self, loss_per_sample, group):
         g = torch.as_tensor(group, device=self.device)
-        losses = torch.zeros(self.q.numel(), device=self.device)
-        for k in range(self.q.numel()):
-            m = g == k
+        nr = self.num_real
+        losses = torch.zeros(nr, device=self.device)
+        real_losses = torch.zeros(nr, device=self.device)
+        for k in range(nr):
+            m = (g % nr) == k
             if m.any():
                 losses[k] = loss_per_sample[m].mean()
+            mr = g == k
+            real_losses[k] = (loss_per_sample[mr].mean() if mr.any() else losses[k])
+        # the group weights are updated from REAL samples only; synthetic
+        # samples still receive gradient but cannot dilute group statistics
         with torch.no_grad():
-            self.q = self.q * torch.exp(self.eta * losses.detach())
+            self.q = self.q * torch.exp(self.eta * real_losses.detach())
             self.q = self.q / self.q.sum()
         return (self.q.detach() * losses).sum()
 
@@ -93,11 +102,13 @@ def fit(model, train_loader, val_loader, cfg, device, num_groups=None):
     opt = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9,
                           weight_decay=wd, nesterov=True)
     scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
-    dro = GroupDROLoss(num_groups, device=device) if use_groupdro else None
+    dro = (GroupDROLoss(num_groups, device=device,
+                        num_real=cfg.get("num_real_groups")) if use_groupdro else None)
     total_steps = epochs * len(train_loader)
     step = 0
     history = []
-    best = {"acc": -1.0}
+    select_by = cfg.get("select_by", "acc")
+    best = {"score": -1.0}
 
     for ep in range(epochs):
         model.train()
@@ -144,8 +155,10 @@ def fit(model, train_loader, val_loader, cfg, device, num_groups=None):
         if num_groups:
             rec["val_worst_group"] = val["worst_group"]
         history.append(rec)
-        if val["acc"] > best["acc"]:
-            best = {"acc": val["acc"], "epoch": ep + 1,
+        score = (val["worst_group"]
+                 if (select_by == "worst_group" and num_groups) else val["acc"])
+        if (score, val["acc"]) > (best["score"], best.get("acc", -1.0)):
+            best = {"score": score, "acc": val["acc"], "epoch": ep + 1,
                     "state": {k: v.detach().cpu() for k, v in model.state_dict().items()}}
         print(f"[train] ep {ep + 1}/{epochs} loss {rec['train_loss']:.3f} "
               f"train {rec['train_acc']:.3f} val {rec['val_acc']:.3f}", flush=True)
@@ -155,6 +168,8 @@ def fit(model, train_loader, val_loader, cfg, device, num_groups=None):
     out = evaluate(model, val_loader, device, num_groups=num_groups)
     out["history"] = history
     out["best_epoch"] = best.get("epoch")
+    if dro is not None:
+        out["dro_q"] = dro.q.detach().cpu().tolist()
     return out
 
 

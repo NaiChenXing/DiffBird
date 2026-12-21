@@ -1,8 +1,11 @@
-"""Study 3: break the background-label shortcut in Waterbirds.
+"""DiffBird: counterfactual augmentation for background spurious correlations.
 
-Uses SD inpainting (+ SAM masks) to re-render the background with the opposite
-place, then trains on real + counterfactual images.  Baselines: ERM, GroupDRO,
-JTT.  Metrics: average accuracy and worst-group accuracy on the test split.
+Samples for the two rare combinations (waterbird@land, landbird@water) are
+generated with Stable Diffusion (text-to-image), mixed with the real training
+set, and used to train a ResNet-50.  Baselines and controls: ERM, Dup (real
+duplicates), RandAug (classic augmentation), WrongLabel (flipped labels),
+GroupDRO (uses group labels) and DiffBird+DRO-fix.  Metrics: average accuracy
+and worst-group accuracy on the test split.
 """
 import argparse
 import json
@@ -15,9 +18,8 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 import numpy as np
-import torch
 
-from u10 import CONFIGS, OUTPUTS
+from u10 import CONFIGS, OUTPUTS, ROOT
 from u10.data import ArrayWithGroups, load_waterbirds, prepare_waterbirds
 from u10.studies.common import loader, save_json, summarize
 from u10.train import build_model, evaluate, fit, make_transforms
@@ -51,38 +53,69 @@ def main():
         cfg["train"]["workers"] = 0
         cfg["train"]["pretrained"] = False
         cfg["gen"]["enabled"] = False
+        cfg["gen"]["syn_dir"] = str(out / "syn")   # smoke: no real synthetic set
     log.log(event="data", n_train=len(y_tr), groups=np.bincount(g_tr, minlength=4).tolist())
 
-    # ---------------- counterfactual backgrounds --------------------------
-    syn_dir = out / "syn"
+    # ---------------- counterfactual samples ---------------------------------
+    syn_dir = Path(cfg["gen"].get("syn_dir", "")) if cfg["gen"].get("syn_dir") else out / "syn"
+    if not syn_dir.is_absolute():
+        syn_dir = ROOT / syn_dir
     per_combo = int(cfg["gen"]["per_combo"])
+    use_per = cfg["gen"].get("use_per_combo")
+    prompt_set = cfg["gen"].get("prompt_set", "base")
+    include = cfg["gen"].get("include", "both")
     expected_n = per_combo * 2
     meta = {}
     if (syn_dir / "syn_meta.json").exists():
         meta = json.loads((syn_dir / "syn_meta.json").read_text(encoding="utf-8"))
     gen_done = ((syn_dir / "syn_x.npy").exists()
                 and (syn_dir / "syn_y.npy").exists()
-                and meta.get("n") == expected_n)
+                and meta.get("n") == expected_n
+                and meta.get("prompt_set", "base") == prompt_set)
     if not gen_done and cfg["gen"].get("enabled", True):
         from u10.gen.t2i import generate_counterfactual
         generate_counterfactual(syn_dir, per_combo,
                                 model_id=cfg["gen"]["model"],
                                 steps=cfg["gen"].get("steps", 25),
                                 guidance=cfg["gen"].get("guidance", 7.5),
-                                batch=cfg["gen"].get("batch", 8))
+                                batch=cfg["gen"].get("batch", 8),
+                                prompt_set=prompt_set)
     if (syn_dir / "syn_x.npy").exists():
         syn_x = np.load(syn_dir / "syn_x.npy", mmap_mode="r")
         syn_y = np.load(syn_dir / "syn_y.npy")
         syn_p = np.load(syn_dir / "syn_place.npy")
-        x_all = np.concatenate([np.asarray(x_tr), np.asarray(syn_x)])
+        if include == "g2":
+            keep = (syn_y == 1) & (syn_p == 0)
+        elif include == "g1":
+            keep = (syn_y == 0) & (syn_p == 1)
+        else:
+            keep = np.ones(len(syn_y), dtype=bool)
+        idxs = np.where(keep)[0]
+        if use_per is not None:
+            k = int(use_per)
+            picked = []
+            for (lab, pl) in ((1, 0), (0, 1)):
+                c = np.where(keep & (syn_y == lab) & (syn_p == pl))[0][:k]
+                picked.append(c)
+            idxs = np.concatenate(picked)
+        syn_x = np.asarray(syn_x)[idxs]
+        syn_y = syn_y[idxs]
+        syn_p = syn_p[idxs]
+        x_all = np.concatenate([np.asarray(x_tr), syn_x])
         y_all = np.concatenate([y_tr, syn_y])
         g_all = np.concatenate([g_tr, syn_y.astype(np.int64) * 2 + syn_p])
+        g_all_off = None
+        if any(r["name"] == "diff_dro_fix" for r in cfg["runs"]):
+            g_all_off = np.concatenate([g_tr,
+                (syn_y.astype(np.int64) * 2 + syn_p) + 4])
         n_syn = len(syn_y)
-        log.log(event="synth", n=int(n_syn),
-                per_combo=per_combo,
+        log.log(event="synth", n=int(n_syn), per_combo=per_combo,
+                use_per_combo=use_per, include=include, prompt_set=prompt_set,
                 label_counts=np.bincount(syn_y, minlength=2).tolist())
     else:
         x_all, y_all, g_all = np.asarray(x_tr), y_tr, g_tr
+        syn_x = syn_y = syn_p = None
+        g_all_off = None
         n_syn = 0
     n_real = len(y_tr)
     cfg["train"]["num_groups"] = NUM_GROUPS
@@ -96,6 +129,25 @@ def main():
     x_dup = np.concatenate([np.asarray(x_tr), np.asarray(x_tr)[dup_sel]])
     y_dup = np.concatenate([y_tr, y_tr[dup_sel]])
     g_dup = np.concatenate([g_tr, g_tr[dup_sel]])
+
+    # control: same extra volume, but classic augmentation of real images
+    x_ra = y_ra = g_ra = None
+    if any("randaug" in r["name"] for r in cfg["runs"]):
+        from torchvision import transforms as TT
+        from PIL import Image
+        tf = TT.Compose([TT.RandAugment(num_ops=2, magnitude=9)])
+        aug = np.stack([np.asarray(tf(Image.fromarray(np.asarray(x_tr[i]))))
+                        for i in dup_sel]).astype(np.uint8)
+        x_ra = np.concatenate([np.asarray(x_tr), aug])
+        y_ra = np.concatenate([y_tr, y_tr[dup_sel]])
+        g_ra = np.concatenate([g_tr, g_tr[dup_sel]])
+
+    # control: same synthetic images, labels flipped
+    x_wl = y_wl = g_wl = None
+    if any("wronglabel" in r["name"] for r in cfg["runs"]) and syn_x is not None:
+        x_wl = x_all
+        y_wl = np.concatenate([y_tr, 1 - syn_y])
+        g_wl = np.concatenate([g_tr, (1 - syn_y).astype(np.int64) * 2 + syn_p])
 
     va = ArrayWithGroups(x_va, y_va, g_va, make_transforms(224, False))
     te = ArrayWithGroups(x_te, y_te, g_te, make_transforms(224, False))
@@ -116,63 +168,43 @@ def main():
             use_dro = "dro" in run["name"]
             if run["name"] == "dup":
                 X, Y, G, idx = x_dup, y_dup, g_dup, np.arange(len(y_dup))
+            elif "randaug" in run["name"] and x_ra is not None:
+                X, Y, G, idx = x_ra, y_ra, g_ra, np.arange(len(y_ra))
+            elif "wronglabel" in run["name"] and x_wl is not None:
+                X, Y, G, idx = x_wl, y_wl, g_wl, np.arange(len(y_wl))
+            elif run["name"] == "diff_dro_fix" and g_all_off is not None:
+                X, Y, G, idx = x_all, y_all, g_all_off, np.arange(len(y_all))
             elif "diff" in run["name"]:
                 X, Y, G, idx = x_all, y_all, g_all, np.arange(len(y_all))
             else:
                 X, Y, G, idx = x_all, y_all, g_all, np.arange(n_real)
-            w = None
-            if run["name"] == "jtt":
-                w = jtt_weights(x_all, y_all, g_all, idx, cfg, device, va_loader)
-            sampler = None
-            if w is not None:
-                sampler = torch.utils.data.WeightedRandomSampler(
-                    torch.tensor(w, dtype=torch.double), num_samples=len(idx),
-                    replacement=True)
-
             ds = ArrayWithGroups(X, Y, G, make_transforms(224, True), idx)
-            tr_loader = loader(ds, cfg["train"]["batch"], True, sampler=sampler, workers=W)
+            tr_loader = loader(ds, cfg["train"]["batch"], True, workers=W)
 
             model = build_model(cfg["train"].get("arch", "resnet50"), 2, 224,
                                 pretrained=cfg["train"].get("pretrained", True)).to(device)
             tcfg = dict(cfg["train"], groupdro=use_dro)
-            fit(model, tr_loader, va_loader, tcfg, device, num_groups=NUM_GROUPS)
+            ng = NUM_GROUPS
+            if run["name"] == "diff_dro_fix":
+                tcfg["num_real_groups"] = NUM_GROUPS
+                ng = NUM_GROUPS * 2
+            fit_out = fit(model, tr_loader, va_loader, tcfg, device, num_groups=ng)
 
-            res = evaluate(model, te_loader, device, num_groups=NUM_GROUPS)
+            res = evaluate(model, te_loader, device, num_groups=NUM_GROUPS, return_logits=True)
+            ensure_dir(out / "preds")
+            np.savez(out / "preds" / f"{tag}.npz", y=res["y"], pred=res["pred"],
+                     group=res["group"])
             rec = {"run": run["name"], "seed": seed, "acc": res["acc"],
-                   "worst_group": res["worst_group"], "groups": res["groups"]}
+                   "worst_group": res["worst_group"], "groups": res["groups"],
+                   "best_epoch": fit_out.get("best_epoch")}
+            if "dro_q" in fit_out:
+                rec["dro_q"] = fit_out["dro_q"]
             save_json(rpath, rec)
             log.log(event="run_done", run=run["name"], seed=seed,
                     acc=round(res["acc"], 4), worst=round(res["worst_group"], 4))
 
     rows = summarize(out)
     print_table(rows)
-
-
-def jtt_weights(x, y, g, idx, cfg, device, va_loader):
-    """Just-Train-Twice: up-weight examples the first ERM model gets wrong."""
-    from u10.train import build_model
-    ds = ArrayWithGroups(x, y, g, make_transforms(224, True), idx)
-    tr = loader(ds, cfg["train"]["batch"], True, workers=cfg["train"].get("workers", 8))
-    model = build_model("resnet50", 2, 224,
-                        pretrained=cfg["train"].get("pretrained", True)).to(device)
-    fit(model, tr, va_loader,
-        {**cfg["train"], "epochs": cfg["train"].get("jtt_stage1_epochs", 10)},
-        device, num_groups=NUM_GROUPS)
-    model.eval()
-    wrong = np.zeros(len(idx), dtype=bool)
-    with torch.no_grad():
-        pos = 0
-        for i in range(0, len(idx), 128):
-            j = idx[i:i + 128]
-            xb = torch.from_numpy(np.asarray(x[j])).permute(0, 3, 1, 2).float().div(255)
-            xb = (xb - 0.5) / 0.5
-            pred = model(xb.to(device)).argmax(1).cpu().numpy()
-            wrong[pos:pos + len(j)] = pred != y[j]
-            pos += len(j)
-    print(f"[jtt] stage-1 error rate {wrong.mean():.3f}")
-    w = np.ones(len(idx))
-    w[wrong] = cfg["train"].get("jtt_upweight", 3.0)
-    return w
 
 
 def print_table(rows):

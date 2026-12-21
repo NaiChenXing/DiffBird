@@ -1,11 +1,15 @@
-# Study 3 — counterfactual augmentation with text-to-image diffusion
+# DiffBird — counterfactual augmentation with text-to-image diffusion
 gen:
   enabled: true
   model: stable-diffusion-v1-5/stable-diffusion-v1-5
-  per_combo: 1500      # per rare combination (waterbird/land, landbird/water)
+  syn_dir: outputs/syn_base    # synthetic-set directory (generate/read)
+  per_combo: 1500              # images generated per rare combination
   steps: 25
   guidance: 7.5
   batch: 8
+  prompt_set: base             # base | style
+  include: both                # both | g2 | g1
+  use_per_combo: null          # optional cap on images per combination
 
 train:
   arch: resnet50
@@ -15,15 +19,17 @@ train:
   lr: 0.001
   wd: 0.0005
   label_smoothing: 0.0
-  seeds: [0, 1]
+  select_by: worst_group       # acc | worst_group
+  seeds: [0, 1, 2]
   workers: 12
-  jtt_stage1_epochs: 10
-  jtt_upweight: 3.0
 
+# default (base-synthetic) runs; style variants are launched separately by
+# scripts/run_v5_matrix.sh
 runs:
   - {name: erm}
   - {name: groupdro}
-  - {name: jtt}
   - {name: diff}
-  - {name: diff_dro}
-  - {name: dup}          # control: real data + duplicated real images
+  - {name: dup}
+  - {name: randaug}
+  - {name: wronglabel}
+  - {name: diff_dro_fix}
