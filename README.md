@@ -44,7 +44,7 @@ A 协议（只按 val_acc 选模，训练与选模全程不用组标签）作为
 | RandAug | 88.64 | 64.38 |
 | WrongLabel | 87.22 | 57.48 |
 
-完整结果、显著性检验（G2 上的配对 McNemar）与讨论见 `final/` 中的报告与 PPT。
+完整结果、显著性检验（G2 上的配对 McNemar）与图表见 `outputs/s3_v5/`。
 
 ---
 
@@ -71,7 +71,6 @@ DiffBird/
 │   ├── run_v5_matrix.sh                   # 主矩阵（B 协议）
 │   ├── run_v5A_matrix.sh                  # 协议 A 敏感性矩阵
 │   ├── report.sh/.py                      # 汇总表、图、FINAL_REPORT.md
-│   ├── build_report.py / build_slides.py  # 生成 final/ 中的报告与 PPT
 │   ├── sig.py                             # 配对 McNemar 检验
 │   └── smoke.sh / make_smoke_data.py      # CPU 冒烟测试
 ├── outputs/                    # 结果与合成集（gitignored）
@@ -80,7 +79,6 @@ DiffBird/
 │   ├── s3_v5/                  # B 协议结果（runs / preds / 图 / FINAL_REPORT.md）
 │   └── s3_v5A/                 # A 协议结果
 ├── data/                       # 原始数据（gitignored）
-├── final/                      # 报告、PPT 与图（可整体移走）
 ├── requirements.txt
 └── .gitignore
 ```
@@ -143,11 +141,3 @@ bash scripts/run_v5A_matrix.sh 3
 - WrongLabel 与 DRO-fix 使用 base 合成集（非 style）；style 的翻标签对照未运行。
 - 选择偏差：style 是在若干 prompt/比例变体中事后选出的最佳变体之一；report 中保留了全部对照。
 - 尚未做背景翻转测试 / Grad-CAM 等机制验证。
-
-## 交付物
-
-`final/` 下包含最终报告、PPT 与图；详见 `final/README.md`。
-
-- `final/DiffBird_v5_课程大作业报告.docx`（13 页）
-- `final/DiffBird_v5_汇报.pptx`（15 页，含讲稿备注）
-- `final/figures/`（4 张图）
